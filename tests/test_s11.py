@@ -16,7 +16,9 @@ import numpy as np
 import pytest
 from scipy.signal.windows import blackmanharris
 
+from eigsep_cal import calkit
 from eigsep_cal import s11 as s11_mod
+from eigsep_cal import vna_corrections as vc
 from eigsep_cal.s11 import S11, timestamp_from_filename
 
 NFREQ = 8
@@ -717,3 +719,48 @@ def test_repr_mentions_state(loaded):
     s11 = S11(loaded)
     assert "uncalibrated" in repr(s11)
     assert "calibrated" in repr(s11.calibrate(None, None))
+
+
+# -- the correct hook -----------------------------------------------
+
+
+def test_no_hook_is_the_bare_internal_osl(loaded, tmp_path):
+    osl_npz = _osl_npz(tmp_path)
+    sw = _sparams_npz(tmp_path)
+    s11 = S11(loaded).calibrate(sw, osl_npz)
+    same = S11(loaded).calibrate(sw, osl_npz, correct=lambda z, k, t: z)
+    model = np.array([np.load(osl_npz)[k] for k in "OSL"])
+    vna = calkit.network_sparams(model, OSL)
+
+    for dut in s11.duts:
+        for t, planes in s11._planes[dut].items():
+            want = calkit.de_embed_sparams(vna, planes["raw"])
+            np.testing.assert_array_equal(planes["vna"], want)
+            for plane, y in planes.items():
+                np.testing.assert_array_equal(y, same._planes[dut][t][plane])
+
+
+def test_hook_removing_a_conjugate_image_recovers_the_clean_gamma(raw_dir):
+    beta = (2e-3 + 1e-3j) * np.linspace(0.5, 1.5, NFREQ)
+    dut = _dut(0.3 + 0.1j)
+    cal = dict(zip(s11_mod.OSL_KEYS, vc.apply_conjugate(OSL, beta)))
+    clean = raw_dir("clean.h5", {"ant": dut})
+    dirty = raw_dir(
+        "dirty.h5", {"ant": vc.apply_conjugate(dut, beta)}, cal_data=cal
+    )
+    seen = []
+
+    def correct(z, name, t):
+        seen.append((name, t))
+        return vc.remove_conjugate(z, beta)
+
+    want = S11(clean).calibrate(None, None).ant[1000.0]["vna"]
+    off = S11(dirty).calibrate(None, None).ant[1000.0]["vna"]
+    on = S11(dirty).calibrate(None, None, correct=correct).ant[1000.0]
+
+    assert np.max(np.abs(off - want)) > 1e-4
+    np.testing.assert_allclose(on["vna"], want, atol=1e-14)
+    np.testing.assert_array_equal(on["raw"], vc.apply_conjugate(dut, beta))
+    assert sorted(seen) == sorted(
+        [(k, 1000.0) for k in s11_mod.OSL_KEYS] + [("ant", 1000.0)]
+    )
