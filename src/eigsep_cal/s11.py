@@ -88,6 +88,9 @@ PACKAGED = "packaged"
 #: Calibration planes, ordered shallowest to deepest.
 PLANES = ("raw", "vna", "dut", "lna")
 
+#: A file's internal open/short/load readings.
+OSL_KEYS = ("VNAO", "VNAS", "VNAL")
+
 # 2025-season files carry no "metadata_snapshot_unix" in their header:
 # the capture time lives only in the filename, e.g.
 # "ants11_20250719_102527.h5" -> "20250719_102527", read as local
@@ -287,9 +290,7 @@ class S11:
         """The file's own VNAO/VNAS/VNAL set, or None."""
         cal_data = entry["cal_data"]
         try:
-            osl = np.array(
-                [cal_data["VNAO"], cal_data["VNAS"], cal_data["VNAL"]]
-            )
+            osl = np.array([cal_data[k] for k in OSL_KEYS])
         except KeyError as e:
             # Per-file, unlike the whole-run inputs to calibrate(): a
             # file with no internal-OSL capture is skipped, it does
@@ -304,7 +305,7 @@ class S11:
 
     # -- calibration ------------------------------------------------
 
-    def calibrate(self, switchpaths=PACKAGED, osldata=PACKAGED):
+    def calibrate(self, switchpaths=PACKAGED, osldata=PACKAGED, correct=None):
         """Walk every capture down the calibration chain.
 
         Defaults to this season's packaged files. ``None`` for both
@@ -317,6 +318,12 @@ class S11:
             npz of switch-path S-parameters, keyed by state name.
         osldata : str or Path or None, optional
             npz of characterized OSL standards ``O``/``S``/``L``.
+        correct : callable, optional
+            ``correct(reading, name, timestamp)`` returns a raw reading
+            corrected (e.g. by :mod:`eigsep_cal.vna_corrections`). It is
+            applied before the internal OSL to every DUT reading (``name``
+            the DUT) and internal standard (``"VNAO"``, ``"VNAS"``,
+            ``"VNAL"``); the ``"raw"`` plane stays as read.
 
         Returns
         -------
@@ -332,8 +339,19 @@ class S11:
         deembed = DEEMBED_DICTS[self.year]
         embed = EMBED_DICTS[self.year]
 
+        osls = self.osls
+        if correct is not None:
+            osls = {
+                mode: {
+                    t: np.array(
+                        [correct(y, k, t) for y, k in zip(o, OSL_KEYS)]
+                    )
+                    for t, o in bank.items()
+                }
+                for mode, bank in self.osls.items()
+            }
         for dut, by_time in self._planes.items():
-            bank = self.osls["rec" if dut == "rec" else "ant"]
+            bank = osls["rec" if dut == "rec" else "ant"]
             if not bank:
                 raise ValueError(
                     "no usable internal-OSL captures for mode "
@@ -343,10 +361,11 @@ class S11:
             times = np.array(list(bank))
             for timestamp, planes in by_time.items():
                 osl = bank[times[np.argmin(np.abs(times - timestamp))]]
+                raw = planes["raw"]
+                if correct is not None:
+                    raw = correct(raw, dut, timestamp)
                 vna_sparams = calkit.network_sparams(osl_model, osl)
-                planes["vna"] = calkit.de_embed_sparams(
-                    vna_sparams, planes["raw"]
-                )
+                planes["vna"] = calkit.de_embed_sparams(vna_sparams, raw)
                 if not quicklook:
                     self._switch_planes(
                         planes, dut, sparams, deembed, embed, switchpaths

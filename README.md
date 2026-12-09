@@ -137,6 +137,28 @@ out rather than raising. `get_s11(dut, timestamp)` additionally pairs
 the DUT with the receiver, and `get_dly` / `get_all_dlys` give the
 Blackman-Harris-windowed delay spectrum on `dlys`.
 
+### R60 corrections
+
+Two errors of the Copper Mountain R60 VNA survive the internal OSL: a
+conjugate (IQ-image) term, `z = y + beta conj(y)`, and a complex step
+across 46.875 MHz. `eigsep_cal.vna_corrections` has functions to measure
+and remove them (`estimate_beta` from a long open or shorted cable,
+`remove_conjugate`, `fit_step`, `remove_step`); `calibrate` applies
+whatever its `correct` hook returns to every raw reading, DUTs and
+internal standards (`"VNAO"`, `"VNAS"`, `"VNAL"`), before the internal
+OSL:
+
+```python
+from eigsep_cal.vna_corrections import estimate_beta, remove_conjugate
+
+beta = estimate_beta([p["raw"] for p in s11.sp1_open.values()], s11.freqs_mhz)
+s11.calibrate(correct=lambda z, name, t: remove_conjugate(z, beta))
+```
+
+Which reading gets which correction, and the step's windows, are the
+caller's: they belong to one VNA unit and frequency grid. With no hook
+the chain is unchanged.
+
 ### Frequency axes
 
 Nothing here interpolates in frequency. A directory can mix sweep
@@ -168,6 +190,8 @@ uv run ruff check .
 
 ## Recent changes
 
+- 2026-12-09: `vna_corrections` and `S11.calibrate(correct=...)`: the R60's
+  conjugate term and 46.875 MHz step, opt-in.
 - 2026-10-20: `noise_source` added: the noise source's temperature at P from a
   hot/reference-load bench run, independent of the receiver, and the `T_NS` a
   given receiver takes of it, for a `tcal` built on a measured noise source.
